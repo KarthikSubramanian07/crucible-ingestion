@@ -4,13 +4,20 @@
 
 `crucible-ingestion` is the Python package and CLI (`crucible-ingest`) for extracting metadata, thumbnails, samples, and child datasets from scientific files into an `IngestionPacket` and applying that packet to the Crucible Data Platform via `nano-crucible`.
 
-It does not own HTTP transport or API resource schemas (owned by `nano-crucible` and `crucible-api`) and does not own RabbitMQ queue consumption or cloud worker deployment (owned by `ingestion-cloud-consumer`).
+It does not own HTTP transport or API resource schemas (owned by `nano-crucible` and `crucible-api`) and does not own RabbitMQ queue consumption or worker images and deployment (owned by `crucible-ingestion-worker`, formerly `ingestion-cloud-consumer`).
 
-## Production deploy hazard
+## Release and deploy path
 
-Pushing to `main` on GitHub triggers `.github/workflows/notify-consumer.yml`, which sends a `repository_dispatch` (`crucible-ingestion-updated`) to `ingestion-cloud-consumer`. That workflow automatically commits a `uv.lock` bump to `ingestion-cloud-consumer` `main` and triggers an immediate production Cloud Build and GKE rollout.
+Releases reach production in several steps:
 
-Never push directly to `main` without explicit user authorization and coordination with `ingestion-cloud-consumer`.
+1. A tag `vX.Y.Z` matching `version` in `pyproject.toml` runs `.github/workflows/release.yml`. It builds the package, publishes it to PyPI via trusted publishing, and creates a GitHub Release. **A PyPI version cannot be re-uploaded or reused, even after deletion.**
+2. Dependabot in `crucible-ingestion-worker` checks daily, with no cooldown, and opens a PR bumping `crucible-ingestion` in that repo's `uv.lock`.
+3. Merging that PR and tagging the worker builds and publishes a worker image to `ghcr.io/molecularfoundrycrucible/crucible-ingestion-worker`.
+4. Production pins the worker image by digest in the deployment configuration, so a new image reaches production only when that pin is updated.
+
+Staging is separate: it rebuilds the worker against this repository's `main` from its own Cloud Build trigger. **Pushing or merging to `main` can therefore change staging.**
+
+Never push a release tag, push directly to `main`, or merge to `main` without explicit user authorization. Coordinate releases with the `crucible-ingestion-worker` maintainers.
 
 ## Repository map
 
@@ -26,7 +33,7 @@ Never push directly to `main` without explicit user authorization and coordinati
 
 - **Separation of `parse()` and `push_packet()`**: Ingestors and `parse()` must never write to Crucible. Anything to be created or linked (`samples`, `children`, `keywords`, `thumbnails`, `scientific_metadata`) is attached to the returned `IngestionPacket` and applied only inside `push_packet()`.
 - **Parsing is not purely offline**: When a dataset record for `dsid` already exists in Crucible, `parse()` reads the existing dataset, files, project users, and sessions via `nano-crucible` so user-supplied fields at dataset creation take precedence over parsed defaults.
-- **Logical filename vs local path (`match_name`)**: Callers such as `ingestion-cloud-consumer` download staged files to a temporary local path (`/tmp/...`) while passing the original logical filename via `match_name` to `find_supported_ingestor(file_path, match_name=...)` and `parse(file_path, dsid=..., match_name=...)`. `is_file_supported()` matches against `match_name` (when provided) while reading bytes from `file_path`, and `packet.dataset_fields["file_to_upload"]` preserves the logical `match_name` rather than the temporary disk path.
+- **Logical filename vs local path (`match_name`)**: Callers such as `crucible-ingestion-worker` download staged files to a temporary local path (`/tmp/...`) while passing the original logical filename via `match_name` to `find_supported_ingestor(file_path, match_name=...)` and `parse(file_path, dsid=..., match_name=...)`. `is_file_supported()` matches against `match_name` (when provided) while reading bytes from `file_path`, and `packet.dataset_fields["file_to_upload"]` preserves the logical `match_name` rather than the temporary disk path.
 - **Registry ordering**: `find_supported_ingestor()` returns the first class in `ingestor_list` whose `is_file_supported()` returns `True`. Specific file-format ingestors must precede general fallback ingestors.
 
 ## Validation tiers and safety boundaries
@@ -51,3 +58,7 @@ Never push directly to `main` without explicit user authorization and coordinati
 
 - Never commit credentials, API keys, signed URLs, or unreviewed sensitive scientific metadata.
 - Do not use em dashes in documentation, comments, or commit messages; use `-` or `--`.
+
+## Local notes
+
+If a git-ignored `AGENTS.local.md` exists in the repository root, read it too. It holds machine- or user-specific handoff notes that must not be committed.
