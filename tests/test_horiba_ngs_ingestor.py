@@ -10,6 +10,7 @@ import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from crucible_ingestion.client import set_client
@@ -131,7 +132,10 @@ def test_spectrum_with_single_history_entry(tmp_path, offline_client):
 def test_every_fixture_parses(path):
     ngs = parse_ngs(path.read_bytes())
     assert ngs["title"] == path.stem
-    assert len(ngs["intensities"]) == 8586
+    # point count depends on grating and range: 8586 for the CFO scans, 1024 for the OD-filter ones
+    assert len(ngs["intensities"]) >= 2
+    assert np.isfinite(ngs["intensities"]).all()
+    assert ngs["x_start"] != ngs["x_end"]
     assert ngs["acquisition"]["Instrument"]["value"] == "LabRam"
 
 
