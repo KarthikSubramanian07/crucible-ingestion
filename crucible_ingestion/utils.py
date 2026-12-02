@@ -86,6 +86,49 @@ def deep_merge_skip_empty(target, source):
     return target
 
 
+def _is_empty(value):
+    return value is None or value == "" or value == "unknown"
+
+
+def prefer_parsed(parsed, existing):
+    """A fresh parse of metadata the ingestor owns, filling only its empty values from existing.
+
+    The opposite precedence to deep_merge_skip_empty: parsed values win, lists included,
+    and keys only the existing copy has are dropped, so re-ingesting a changed file
+    replaces what an earlier ingestion of it wrote. A value the parse left empty (such as
+    a placeholder a person may have filled in on the record) keeps the existing value.
+    """
+    if isinstance(parsed, dict) and isinstance(existing, dict):
+        merged = {}
+        for key, value in parsed.items():
+            if key in existing:
+                merged[key] = prefer_parsed(value, existing[key])
+            else:
+                merged[key] = value
+        return merged
+    if _is_empty(parsed) and not _is_empty(existing):
+        return existing
+    return parsed
+
+
+def get_path(data, path):
+    """data[path[0]][path[1]]..., or None when any step is missing."""
+    for key in path:
+        if not isinstance(data, dict) or key not in data:
+            return None
+        data = data[key]
+    return data
+
+
+def set_path(data, path, value):
+    """Set data[path[0]]...[path[-1]] = value, creating intermediate dicts."""
+    for key in path[:-1]:
+        if not isinstance(data.get(key), dict):
+            data[key] = {}
+        data = data[key]
+    data[path[-1]] = value
+
+
 def get_ingestion_githash():
     try:
         direct_url = distribution("crucible-ingestion").read_text("direct_url.json")
