@@ -319,12 +319,26 @@ def push_packet(packet, include_file=False, skip_child_ingestion=False):
 
 
     # thumbnails
+    existing_thumbnails = None
     for thumbnail in packet.thumbnails:
         try:
-            logger.info(f"Adding thumbnail image: {thumbnail['caption']=}")
-            res = get_client().datasets.add_thumbnail(packet.unique_id, 
-                                                      thumbnail['thumbnail'],
-                                                      thumbnail['caption'])
+            existing_id = None
+            if thumbnail.get('replace'):
+                # a re-ingested file updates its earlier thumbnail instead of adding another;
+                # thumbnail names are the captions, unique per file for ingestors that opt in
+                if existing_thumbnails is None:
+                    existing_thumbnails = {t['thumbnail_name']: t['id'] for t in
+                                           get_client().datasets.get_thumbnails(packet.unique_id)}
+                existing_id = existing_thumbnails.get(thumbnail['caption'])
+            if existing_id is not None:
+                logger.info(f"Replacing thumbnail image: {thumbnail['caption']=}")
+                get_client().datasets.update_thumbnail(packet.unique_id, existing_id,
+                                                       image=thumbnail['thumbnail'])
+            else:
+                logger.info(f"Adding thumbnail image: {thumbnail['caption']=}")
+                get_client().datasets.add_thumbnail(packet.unique_id,
+                                                    thumbnail['thumbnail'],
+                                                    thumbnail['caption'])
         except Exception as err:
             logger.error(f"Failed to add thumbnail with error {err}")
     

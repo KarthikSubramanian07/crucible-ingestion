@@ -134,6 +134,6 @@ class GCChromatogramIngestor(CrucibleDatasetIngestor):
             fig.savefig(buf, format='png', dpi=150, bbox_inches='tight')
             plt.close(fig)
             buf.seek(0)
-            self.add_thumbnail(Image.open(buf), title, size=(500, 500))
+            self.add_thumbnail(Image.open(buf), title, size=(500, 500), replace=True)
         except Exception as err:
             logger.error(f'Failed to generate GC chromatogram thumbnail: {err}')

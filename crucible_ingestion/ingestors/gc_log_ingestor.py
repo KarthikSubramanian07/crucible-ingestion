@@ -246,27 +246,41 @@ class GCLogIngestor(CrucibleDatasetIngestor):
         self.keywords += self._detectors()
         super().parse_keywords()
 
-    # def get_thumbnails(self):
-    #     self.thumbnails = []
-    #     try:
-    #         rows = self._read_rows()
-    #         start = rows[0]['timestamp']
-    #         elapsed_h = [(row['timestamp'] - start).total_seconds() / 3600 for row in rows]
+    def get_thumbnails(self):
+        """One plot per detector: each compound's peak area against time since the first injection.
 
-    #         fig, ax = plt.subplots()
-    #         for compound in self.scientific_metadata['compounds']:
-    #             areas = [next((p['area'] for p in row['peaks'] if p['compound'] == compound), None)
-    #                      for row in rows]
-    #             ax.plot(elapsed_h, areas, marker='.', linestyle='-', label=compound)
-    #         ax.set_xlabel('Time since first injection (h)')
-    #         ax.set_ylabel('Peak area')
-    #         ax.legend(fontsize='small')
+        Needs the named peak arrays, so a log without a usable control file gets no thumbnail.
+        The caption is unique to the log and detector, so re-ingesting a grown log updates
+        its plot instead of adding another.
+        """
+        self.thumbnails = []
+        for detector in self._parsed_detectors:
+            block = self.scientific_metadata.get(detector) or {}
+            compounds = block.get('compounds') or {}
+            series = {name: arrays['Area'] for name, arrays in compounds.items()
+                      if any(v is not None for v in arrays.get('Area') or [])}
+            if not series:
+                continue
+            try:
+                times = [dt.fromisoformat(t) for t in block['injections']['timestamp']]
+                elapsed_s = [(t - times[0]).total_seconds() for t in times]
+                in_hours = elapsed_s[-1] >= 2 * 3600
+                x = [e / 3600 if in_hours else e / 60 for e in elapsed_s]
 
-    #         buf = BytesIO()
-    #         fig.savefig(buf, format='png', dpi=150, bbox_inches='tight')
-    #         plt.close(fig)
-    #         buf.seek(0)
-    #         detector = self.scientific_metadata.get('detector') or 'GC'
-    #         self.add_thumbnail(Image.open(buf), f'{detector} peak area vs time')
-    #     except Exception as err:
-    #         logger.error(f'Failed to generate GC thumbnail: {err}')
+                fig, ax = plt.subplots(figsize=(8, 4.5))
+                for name, areas in series.items():
+                    # None (compound absent from an injection) becomes a gap, not a zero
+                    y = [float('nan') if v is None else v for v in areas]
+                    ax.plot(x, y, marker='.', markersize=4, linewidth=0.8, label=name)
+                ax.set_xlabel(f"Time since first injection ({'h' if in_hours else 'min'})")
+                ax.set_ylabel('Peak area')
+                ax.legend(fontsize='small', ncol=2 if len(series) > 6 else 1)
+                caption = f'{Path(self.match_name).stem}: {detector} peak area vs time'
+                ax.set_title(caption)
+                buf = BytesIO()
+                fig.savefig(buf, format='png', dpi=150, bbox_inches='tight')
+                plt.close(fig)
+                buf.seek(0)
+                self.add_thumbnail(Image.open(buf), caption, size=(500, 500), replace=True)
+            except Exception as err:
+                logger.error(f'Failed to generate GC {detector} peak area thumbnail: {err}')

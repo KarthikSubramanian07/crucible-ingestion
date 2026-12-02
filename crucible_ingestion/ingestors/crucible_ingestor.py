@@ -212,10 +212,18 @@ class CrucibleDatasetIngestor(Dataset):
         return "get_thumbnails completed"
 
 
-    def add_thumbnail(self, image: Image.Image, caption: str, size=(200,200)):
+    def add_thumbnail(self, image: Image.Image, caption: str, size=(200,200), replace=False):
+        """Attach a thumbnail to the packet.
+
+        replace: on push, update the dataset's existing thumbnail with this caption instead
+            of adding another, so re-ingesting a replaced file doesn't duplicate it. Only
+            use it with a caption that is unique to the file.
+        """
         tn = build_b64_thumbnail(image, size)
-        self.thumbnails += [{"thumbnail": tn,
-                             'caption':caption}]
+        entry = {"thumbnail": tn, 'caption': caption}
+        if replace:
+            entry['replace'] = True
+        self.thumbnails += [entry]
 
 
     def owned_metadata_paths(self):
