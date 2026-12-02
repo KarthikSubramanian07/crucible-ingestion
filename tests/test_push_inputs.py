@@ -43,6 +43,8 @@ CALL_SITES = [
     (DatasetOperations, "link_sample", 2, ()),
     (DatasetOperations, "link", 2, ()),
     (DatasetOperations, "add_thumbnail", 3, ()),
+    (DatasetOperations, "get_thumbnails", 1, ()),
+    (DatasetOperations, "update_thumbnail", 2, ("image",)),
     (DatasetOperations, "add_keyword", 2, ()),
     (DatasetOperations, "update_scientific_metadata", 2, ("overwrite",)),
     (DatasetOperations, "assign_instrument", 1, ("instrument_mfid",)),

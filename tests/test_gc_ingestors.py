@@ -357,3 +357,60 @@ def test_reingesting_a_replaced_control_file_replaces_its_entry(tmp_path, client
     assert controls["set_control.CON"]["print_use_channel_1"] is True
     assert "9" not in controls["set_control.CON"]["channels"]
     assert controls["other.CON"] == {"channels": {}}
+
+
+# peak area thumbnail
+
+def test_log_with_control_file_gets_a_peak_area_thumbnail(tmp_path, client):
+    client(ingested_control(tmp_path))
+    packet = parse(opaque(tmp_path, results_log("FID")), DSID, "GCLogIngestor", file_name="set_FID.LOG")
+    assert [t["caption"] for t in packet.thumbnails] == ["set_FID: FID peak area vs time"]
+    assert packet.thumbnails[0]["replace"] is True
+
+
+def test_log_without_control_file_gets_no_thumbnail(tmp_path, client):
+    client()
+    packet = parse(opaque(tmp_path, results_log("FID")), DSID, "GCLogIngestor", file_name="set_FID.LOG")
+    assert packet.thumbnails == []
+
+
+def push_thumbnails(thumbnails, existing):
+    from unittest.mock import MagicMock
+    from crucible_ingestion.data_ingestion import push_packet
+    from crucible_ingestion.packet import IngestionPacket
+    mock = MagicMock()
+    mock.datasets.update.return_value = {"unique_id": DSID}
+    mock.datasets.get_thumbnails.return_value = existing
+    set_client(mock)
+    try:
+        push_packet(IngestionPacket(unique_id=DSID, ingestion_class="GCLogIngestor",
+                                    dataset_fields={}, scientific_metadata={},
+                                    thumbnails=thumbnails))
+    finally:
+        set_client(None)
+    return mock.datasets
+
+
+def test_replaceable_thumbnail_updates_the_existing_one():
+    datasets = push_thumbnails(
+        [{"thumbnail": "dGVzdA==", "caption": "set_FID: FID peak area vs time", "replace": True}],
+        [{"id": 7, "thumbnail_name": "set_FID: FID peak area vs time"},
+         {"id": 8, "thumbnail_name": "other"}])
+    datasets.update_thumbnail.assert_called_once_with(DSID, 7, image="dGVzdA==")
+    datasets.add_thumbnail.assert_not_called()
+
+
+def test_replaceable_thumbnail_is_added_when_none_exists():
+    datasets = push_thumbnails(
+        [{"thumbnail": "dGVzdA==", "caption": "set_FID: FID peak area vs time", "replace": True}],
+        [{"id": 8, "thumbnail_name": "other"}])
+    datasets.add_thumbnail.assert_called_once_with(DSID, "dGVzdA==", "set_FID: FID peak area vs time")
+    datasets.update_thumbnail.assert_not_called()
+
+
+def test_ordinary_thumbnails_are_still_added_without_a_lookup():
+    datasets = push_thumbnails([{"thumbnail": "dGVzdA==", "caption": "spectrum"}],
+                               [{"id": 7, "thumbnail_name": "spectrum"}])
+    datasets.add_thumbnail.assert_called_once_with(DSID, "dGVzdA==", "spectrum")
+    datasets.get_thumbnails.assert_not_called()
+    datasets.update_thumbnail.assert_not_called()
