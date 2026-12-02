@@ -42,6 +42,7 @@ from .bruker_edx_ingestor import BrukerEdxIngestor
 from .gds_chipmap_ingestor import GdsChipMapIngestor
 from .horiba_ngs_ingestor import HoribaNgsIngestor
 from .kratos_xps_ingestor import KratosXpsIngestor
+from .rigaku_smartlab120_ingestor import RigakuSmartLab120Ingestor
 from .emd_ingestor import BerkeleyEmdIngestor
 from .emd_velox_ingestor import VeloxEmdIngestor
 from .mrc_ingestor import MrcIngestor
@@ -95,6 +96,7 @@ ingestor_list = [AFMIngestor,
                 GdsChipMapIngestor,
                 HoribaNgsIngestor,
                 KratosXpsIngestor,
+                RigakuSmartLab120Ingestor,
                 BerkeleyEmdIngestor,
                 VeloxEmdIngestor,
                 MrcIngestor,
