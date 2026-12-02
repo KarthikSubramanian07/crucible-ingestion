@@ -27,6 +27,8 @@ from .scope_foundry_ingestors import ( SimpleTiledImageScopeFoundryH5Ingestor,
                                                 ScopeFoundryH5Ingestor)
 from .rga_tey_batch_ingestor import RgaTeyBatchIngestor
 from .gc_log_ingestor import GCLogIngestor
+from .gc_control_file_ingestor import GCControlFileIngestor
+from .gc_chromatogram_ingestor import GCChromatogramIngestor
 from .biologic_mpt_ingestor import BiologicMptIngestor
 from .image_ingestor import ImageIngestor, TifIngestor
 from .fei_sem_ingestor import FeiSemTifIngestor
@@ -106,6 +108,8 @@ ingestor_list = [AFMIngestor,
                 FeiSemTifIngestor,
                 BiologicMptIngestor,
                 GCLogIngestor,
+                GCControlFileIngestor,
+                GCChromatogramIngestor,
                 NirvanaMultiPosSpecRunIngestor,
                 NirvanaMultiPosLineScanIngestor,
                 NirvanaMultiPosLineScanIngestor_10kLegacy,
