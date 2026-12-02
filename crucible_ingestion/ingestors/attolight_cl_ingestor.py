@@ -115,6 +115,8 @@ class AttolightCLIngestor(CrucibleDatasetIngestor):
         from ..data_ingestion import parse # Fixes circular import errors
 
         for file in self.child_sur:
+            sur_path = str(Path(self.file_to_upload).with_name(file))
+
             child = Dataset(
                 unique_id=mfid()[0], # Manually generate mfid for pre-server parsing behavior
                 project_id=self.project_id,
@@ -123,10 +125,16 @@ class AttolightCLIngestor(CrucibleDatasetIngestor):
                 # timestamp=self.timestamp, # Uncomment for child datasets to share parent timestamps
             )
 
-            # ONLY KEEP WHILE sur_ingestor.py IS ONLY AVAILABLE LOCALLY
-            # ELSE SWITCH TO THE FILES/INGESTOR STYLE
+            # # Server-side ingestion method
+            # child_ds = client.datasets.create(
+            #     dataset=child,
+            #     files=[str(Path(self.file_to_upload).with_name(file))],
+            #     ingestor="SurIngestor",
+            # )
+
+            # Self-initiated parsing method
             child_packet = parse(
-                dataset_to_process=str(Path(self.file_to_upload).with_name(file)), 
+                dataset_to_process=sur_path, 
                 dsid=child.unique_id, 
                 ingestion_class="SurIngestor",
             )
@@ -148,6 +156,7 @@ class AttolightCLIngestor(CrucibleDatasetIngestor):
                 "scientific_metadata": child_packet.scientific_metadata,
                 "parent_id": self.unique_id,
                 "sample_links": [],
+                "files_to_upload": [sur_path,],
                 "thumbnails": child_packet.thumbnails,
             })
 
