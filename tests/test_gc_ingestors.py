@@ -291,3 +291,69 @@ def test_rejects_asc_files_from_other_software(tmp_path):
 def test_columns_resolve_unknown_indices():
     channels = {1: {"PRINT FIELDS": "F0,64"}}
     assert resolve_columns(channels, 1, use_channel_1=False)["peak"] == ["Component", "Unknown (64)"]
+
+
+# re-ingesting a replaced file
+
+def grown_log(detector, runs):
+    rows = [log_line(f"set_{detector}{i:02d}.CHR", "9/24/2026", f"10:{i:02d}:00",
+                     [("CH4", 0.86, 1.55, 10.0 + i, 4.0, 200.0)])
+            for i in range(1, runs + 1)]
+    return BOM + "".join(row + "\r\r\n" for row in rows)
+
+
+def test_reingesting_a_grown_log_replaces_its_own_block(tmp_path, client):
+    control = ingested_control(tmp_path)
+    set_client(SimpleNamespace(datasets=FakeDatasets()))
+    first = parse(opaque(tmp_path, grown_log("FID", 2), "v1"), DSID, "GCLogIngestor",
+                  file_name="set_FID.LOG").scientific_metadata
+    set_client(None)
+    first.update(control)
+
+    # what the dataset holds after the first ingestion, plus uploader and hand-entered values
+    stored = json.loads(json.dumps(first))
+    stored["FID"]["carrier_gas"] = "Ar"
+    stored["TCD"] = {"log_file": "set_TCD.LOG", "injection_count": 5}
+    stored["log_preview"] = {"FID": {"injection_count": 2}}
+    stored["gc_set"] = {"name": "set"}
+    client(stored)
+
+    packet = parse(opaque(tmp_path, grown_log("FID", 3), "v2"), DSID, "GCLogIngestor",
+                   file_name="set_FID.LOG")
+    md = packet.scientific_metadata
+    assert md["FID"]["injection_count"] == 3
+    assert md["FID"]["last_injection_timestamp"] == "2026-09-24T10:03:00"
+    assert md["FID"]["injections"]["run"] == ["set_FID01.CHR", "set_FID02.CHR", "set_FID03.CHR"]
+    assert md["FID"]["compounds"]["CH4"]["Area"] == [11.0, 12.0, 13.0]
+    # a value entered by hand where the parse only has a placeholder is kept
+    assert md["FID"]["carrier_gas"] == "Ar"
+    # everything this log does not own is untouched
+    assert md["TCD"] == {"log_file": "set_TCD.LOG", "injection_count": 5}
+    assert md["log_preview"] == {"FID": {"injection_count": 2}}
+    assert md["gc_set"] == {"name": "set"}
+    assert md["gc_control_files"] == control["gc_control_files"]
+
+
+def test_reingesting_a_replaced_chromatogram_replaces_only_its_entry(tmp_path, client):
+    client({"gc_chromatograms": {
+        "set_FID01.ASC": {"n_points": 10, "header": {"SAMPLE": "old"}},
+        "set_FID02.ASC": {"n_points": 99},
+    }})
+    packet = parse(opaque(tmp_path, chromatogram(points=60)), DSID, "GCChromatogramIngestor",
+                   file_name="set_FID01.ASC")
+    entries = packet.scientific_metadata["gc_chromatograms"]
+    assert entries["set_FID01.ASC"]["n_points"] == 60
+    assert entries["set_FID01.ASC"]["header"]["SAMPLE"] == "RUN1"
+    assert entries["set_FID02.ASC"] == {"n_points": 99}
+
+
+def test_reingesting_a_replaced_control_file_replaces_its_entry(tmp_path, client):
+    client({"gc_control_files": {"set_control.CON": {"print_use_channel_1": False,
+                                                     "channels": {"9": {"ACTIVE": "1"}}},
+                                 "other.CON": {"channels": {}}}})
+    packet = parse(opaque(tmp_path, control_file()), DSID, "GCControlFileIngestor",
+                   file_name="set_control.CON")
+    controls = packet.scientific_metadata["gc_control_files"]
+    assert controls["set_control.CON"]["print_use_channel_1"] is True
+    assert "9" not in controls["set_control.CON"]["channels"]
+    assert controls["other.CON"] == {"channels": {}}

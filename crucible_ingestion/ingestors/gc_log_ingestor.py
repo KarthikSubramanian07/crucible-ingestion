@@ -92,6 +92,7 @@ class GCLogIngestor(CrucibleDatasetIngestor):
             }
             block.update(self._peak_tables(detector, detector_rows))
             self.scientific_metadata[detector] = block
+        self._parsed_detectors = sorted(by_detector)
 
     def _existing_control_files(self):
         """Control files GCControlFileIngestor already stored on this dataset, by file name."""
@@ -218,6 +219,11 @@ class GCLogIngestor(CrucibleDatasetIngestor):
 
     def _detectors(self):
         return [key for key in self.scientific_metadata if key != 'technique']
+
+    def owned_metadata_paths(self):
+        # a re-ingested (grown) log replaces its own detector blocks; the other
+        # detector's block, from the sibling log, is left alone
+        return [(detector,) for detector in self._parsed_detectors]
 
     def parse_measurement(self):
         self.measurement = 'Gas Chromatography'

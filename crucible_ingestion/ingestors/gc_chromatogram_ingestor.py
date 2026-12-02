@@ -96,6 +96,9 @@ class GCChromatogramIngestor(CrucibleDatasetIngestor):
             'gc_chromatograms': {Path(self.match_name).name: entry},
         }
 
+    def owned_metadata_paths(self):
+        return [('gc_chromatograms', Path(self.match_name).name)]
+
     def parse_measurement(self):
         self.measurement = 'Gas Chromatography'
 

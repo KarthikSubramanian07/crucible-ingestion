@@ -1,3 +1,4 @@
+import copy
 import os
 import shutil
 from PIL import Image
@@ -11,7 +12,10 @@ from crucible.models import Dataset
 
 from ..utils import (build_b64_thumbnail,
                      EnhancedJSONEncoder,
-                     deep_merge_skip_empty)
+                     deep_merge_skip_empty,
+                     get_path,
+                     prefer_parsed,
+                     set_path)
 
 from ..client import get_client
 
@@ -214,6 +218,18 @@ class CrucibleDatasetIngestor(Dataset):
                              'caption':caption}]
 
 
+    def owned_metadata_paths(self):
+        """Scientific-metadata paths this ingestion owns, as tuples of keys.
+
+        Values already on the dataset record normally win over parsed ones, so that
+        what a person entered at creation is kept. For an owned path the fresh parse
+        wins instead (empty parsed values still keep the record's), so re-ingesting a
+        replaced or grown file updates what the previous ingestion of it wrote.
+        Default: none.
+        """
+        return []
+
+
     def to_ig_from_sql(self, dataset_obj, sql_import_attr):
 
         for attr in sql_import_attr:
@@ -233,7 +249,15 @@ class CrucibleDatasetIngestor(Dataset):
                     else:
                         # should be an empty dictionary; but just in case
                         existing_metadata = dataset_obj[attr]
+                    # what this ingestor owns comes from the fresh parse, not the record
+                    # copied, because the merge below edits nested dicts in place
+                    owned = [(path, copy.deepcopy(get_path(self.scientific_metadata, path)))
+                             for path in self.owned_metadata_paths()]
                     deep_merge_skip_empty(self.scientific_metadata, existing_metadata)
+                    for path, parsed in owned:
+                        if parsed is not None:
+                            set_path(self.scientific_metadata, path,
+                                     prefer_parsed(parsed, get_path(existing_metadata, path)))
                     continue
 
                 if attr == "timestamp" and self.timestamp:

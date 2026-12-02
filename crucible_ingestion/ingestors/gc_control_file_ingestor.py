@@ -58,6 +58,9 @@ class GCControlFileIngestor(CrucibleDatasetIngestor):
             },
         }
 
+    def owned_metadata_paths(self):
+        return [('gc_control_files', Path(self.match_name).name)]
+
     def parse_measurement(self):
         self.measurement = 'Gas Chromatography'
 
