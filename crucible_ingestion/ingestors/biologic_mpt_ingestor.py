@@ -17,6 +17,14 @@ ENCODING = 'latin-1'
 TIME_COLUMN = 'time/s'
 CURRENT_COLUMN = 'I/mA'
 POTENTIAL_COLUMN = 'Ewe/V'
+# EC-Lab writes averaged values as '<I>/mA' and '<Ewe>/V' in some techniques
+CURRENT_COLUMNS = (CURRENT_COLUMN, '<I>/mA')
+POTENTIAL_COLUMNS = (POTENTIAL_COLUMN, '<Ewe>/V')
+CYCLE_COLUMN = 'cycle number'
+RE_Z_COLUMN = 'Re(Z)/Ohm'
+MINUS_IM_Z_COLUMN = '-Im(Z)/Ohm'
+TRACE_COLUMNS = {TIME_COLUMN, CYCLE_COLUMN, RE_Z_COLUMN, MINUS_IM_Z_COLUMN,
+                 *CURRENT_COLUMNS, *POTENTIAL_COLUMNS}
 
 TIMESTAMP_FORMATS = ('%m/%d/%Y %H:%M:%S.%f', '%m/%d/%Y %H:%M:%S')
 
@@ -95,7 +103,7 @@ class BiologicMptIngestor(CrucibleDatasetIngestor):
         """Read the measured columns. Used for point counts and the thumbnail
         only; the values themselves are not written to scientific_metadata."""
         columns = [name.strip() for name in column_line.split('\t') if name.strip()]
-        wanted = {TIME_COLUMN, CURRENT_COLUMN, POTENTIAL_COLUMN}
+        wanted = TRACE_COLUMNS
         trace = {name: [] for name in columns if name in wanted}
         for line in data_lines:
             if not line.strip():
@@ -174,29 +182,94 @@ class BiologicMptIngestor(CrucibleDatasetIngestor):
             super().parse_file_timestamp()
 
     def get_thumbnails(self):
+        """Plots chosen by technique, each named '<file stem>: <plot>' so they sort together.
+
+        Chronoamperometry/potentiometry and other time series: current and potential
+        against time. Cyclic and linear sweep voltammetry: current against potential,
+        coloured by cycle. Impedance: a Nyquist plot. Missing columns mean fewer plots,
+        never a failed ingestion. Re-ingesting the file replaces its plots.
+        """
         self.thumbnails = []
         try:
             _, column_line, data_lines = self._read_file()
             _, trace = self._read_trace(column_line, data_lines)
-            times = trace.get(TIME_COLUMN)
-            currents = trace.get(CURRENT_COLUMN)
-            potentials = trace.get(POTENTIAL_COLUMN)
-            if not times or not currents:
-                return
-
-            fig, ax = plt.subplots()
-            ax.plot(times, currents, color='tab:blue')
-            ax.set_xlabel('Time (s)')
-            ax.set_ylabel('I (mA)', color='tab:blue')
-            if potentials:
-                twin = ax.twinx()
-                twin.plot(times, potentials, color='tab:red')
-                twin.set_ylabel('Ewe (V)', color='tab:red')
-
-            buf = BytesIO()
-            fig.savefig(buf, format='png', dpi=300, bbox_inches='tight')
-            plt.close(fig)
-            buf.seek(0)
-            self.add_thumbnail(Image.open(buf), 'Current and potential vs time', size = (500,500))
         except Exception as err:
-            logger.error(f'Failed to generate EC thumbnail: {err}')
+            logger.error(f'Failed to read EC trace for thumbnails: {err}')
+            return
+
+        def first(names):
+            return next((trace[n] for n in names if trace.get(n)), None)
+
+        times, cycles = trace.get(TIME_COLUMN), trace.get(CYCLE_COLUMN)
+        currents, potentials = first(CURRENT_COLUMNS), first(POTENTIAL_COLUMNS)
+        re_z, minus_im_z = trace.get(RE_Z_COLUMN), trace.get(MINUS_IM_Z_COLUMN)
+        technique = self.scientific_metadata.get('technique') or 'unknown technique'
+        kind = technique.lower()
+        stem = Path(self.match_name).stem
+
+        plots = []
+        if any(k in kind for k in ('impedance', 'peis', 'geis')) and re_z and minus_im_z:
+            plots.append(('Nyquist', lambda ax: self._nyquist(ax, re_z, minus_im_z)))
+        elif ('voltammetry' in kind or 'sweep' in kind) and currents and potentials:
+            plots.append(('current vs potential',
+                          lambda ax: self._by_cycle(ax, potentials, currents, cycles)))
+        else:
+            if times and currents:
+                plots.append(('current vs time',
+                              lambda ax: self._vs_time(ax, times, currents, 'I (mA)', 'tab:blue')))
+            if times and potentials:
+                plots.append(('potential vs time',
+                              lambda ax: self._vs_time(ax, times, potentials, 'Ewe (V)', 'tab:red')))
+
+        for name, draw in plots:
+            try:
+                fig, ax = plt.subplots(figsize=(8, 4.5))
+                draw(ax)
+                ax.set_title(f'{stem}\n{technique}: {name}', fontsize='medium')
+                buf = BytesIO()
+                fig.savefig(buf, format='png', dpi=150, bbox_inches='tight')
+                plt.close(fig)
+                buf.seek(0)
+                self.add_thumbnail(Image.open(buf), f'{stem}: {name}', size=(500, 500), replace=True)
+            except Exception as err:
+                plt.close('all')
+                logger.error(f'Failed to generate EC {name} thumbnail: {err}')
+
+    @staticmethod
+    def _points(xs, ys):
+        pairs = [(x, y) for x, y in zip(xs, ys) if x is not None and y is not None]
+        return [x for x, _ in pairs], [y for _, y in pairs]
+
+    def _vs_time(self, ax, times, values, label, color):
+        x, y = self._points(times, values)
+        span = x[-1] - x[0] if x else 0
+        scale, unit = (3600, 'h') if span >= 2 * 3600 else (60, 'min') if span >= 120 else (1, 's')
+        ax.plot([t / scale for t in x], y, color=color, linewidth=0.8)
+        ax.set_xlabel(f'Time ({unit})')
+        ax.set_ylabel(label)
+
+    def _by_cycle(self, ax, potentials, currents, cycles):
+        if cycles and any(c is not None for c in cycles):
+            groups = {}
+            for e, i, c in zip(potentials, currents, cycles):
+                if e is not None and i is not None and c is not None:
+                    groups.setdefault(int(c), ([], []))
+                    groups[int(c)][0].append(e)
+                    groups[int(c)][1].append(i)
+            colors = plt.cm.viridis([k / max(len(groups) - 1, 1) for k in range(len(groups))])
+            for color, (cycle, (e, i)) in zip(colors, sorted(groups.items())):
+                ax.plot(e, i, color=color, linewidth=0.8, label=f'cycle {cycle}')
+            if 1 < len(groups) <= 10:
+                ax.legend(fontsize='small')
+        else:
+            e, i = self._points(potentials, currents)
+            ax.plot(e, i, color='tab:blue', linewidth=0.8)
+        ax.set_xlabel('Ewe (V)')
+        ax.set_ylabel('I (mA)')
+
+    def _nyquist(self, ax, re_z, minus_im_z):
+        x, y = self._points(re_z, minus_im_z)
+        ax.plot(x, y, marker='.', markersize=3, linewidth=0.6, color='tab:blue')
+        ax.set_xlabel('Re(Z) (Ohm)')
+        ax.set_ylabel('-Im(Z) (Ohm)')
+        ax.set_aspect('equal', adjustable='datalim')
