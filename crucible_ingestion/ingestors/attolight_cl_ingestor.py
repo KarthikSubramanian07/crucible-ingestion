@@ -24,7 +24,7 @@ class AttolightCLIngestor(CrucibleDatasetIngestor):
     def is_file_supported(self):
         """Check if the file to upload is a supported xml file based on its extension and content."""
 
-        if Path(self.file_to_upload).suffix.lower() not in self.supported_filetypes:
+        if Path(self.match_name).suffix.lower() not in self.supported_filetypes:
             return False
 
         try:
