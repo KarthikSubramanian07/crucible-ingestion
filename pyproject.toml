@@ -1,6 +1,6 @@
 [project]
 name = "crucible-ingestion"
-version = "0.3.7"
+version = "0.3.8"
 description = "Metadata parsing from data files into the Crucible Data Platform"
 readme = "README.md"
 requires-python = ">=3.11"
