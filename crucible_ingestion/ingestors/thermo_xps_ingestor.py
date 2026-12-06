@@ -54,7 +54,9 @@ through a sector twice, only the streams directly under the root are listed
 (storages are not entered), and the directory, the property sets, the axis stream
 and the number of points and levels are capped. Text values are capped at
 MAX_TEXT_CHARS, so the metadata of a file is at most MAX_LEVELS spectrum entries of
-bounded size. Any damage is reported as VgdFormatError.
+bounded size. Any damage is reported as VgdFormatError. The thumbnails are capped
+on their own terms: a plot draws at most MAX_PLOT_LEVELS levels of at most
+MAX_PLOT_POINTS points each, however long the spectra are.
 """
 from __future__ import annotations
 
@@ -66,12 +68,24 @@ import re
 import struct
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any
+from typing import Any, ClassVar
 
+import matplotlib.pyplot as plt
 import numpy as np
+from PIL import Image
+
+from .crucible_ingestor import CrucibleDatasetIngestor
 
 logger = logging.getLogger(__name__)
+
+# No Crucible instrument record is known for a Thermo XPS yet. Fill these in once the
+# instrument is registered; while the MFID is None the dataset's instrument is left
+# unset and the model named in the file is recorded as scientific metadata only.
+THERMO_XPS_INSTRUMENT_MFID: str | None = None
+THERMO_XPS_INSTRUMENT_ID: str | None = None
+THERMO_XPS_INSTRUMENT_NAME: str | None = None
 
 # Excitation energy assumed (and flagged) when the file records none.
 DEFAULT_PHOTON_ENERGY_EV = 1486.6
@@ -84,6 +98,12 @@ MAX_DIR_ENTRIES = 10_000
 MAX_POINTS = 2_000_000
 # Depth profiles have 10 to 35 levels. Every level adds a spectrum entry to the metadata.
 MAX_LEVELS = 500
+# Levels drawn in one thumbnail; the depth map shows all of them.
+MAX_PLOT_LEVELS = 40
+# Points drawn per line of a thumbnail. Region files have at most about 2,000; a
+# longer spectrum is drawn as the lowest and highest count of each stretch, because
+# the renderer needs hundreds of MB for a noisy line of 100,000 points.
+MAX_PLOT_POINTS = 4_000
 # The property sets of a region file are under 5 kB with fewer than 100 properties.
 MAX_PROPERTY_BYTES = 1024 * 1024
 MAX_PROPERTIES = 4_096
@@ -139,6 +159,14 @@ _EARLIEST_DATE = datetime(1990, 1, 1, tzinfo=UTC)
 _PROFILE_FOLDERS = {"depth profile", "depthprofile", "profile", "snapshot", "snapshots"}
 _TITLE_SUFFIX_RE = re.compile(r"\s*\b(scan|region|spectrum|snapshot)\b\s*$", re.IGNORECASE)
 _CORE_LEVEL_RE = re.compile(r"^([A-Z][a-z]?)\s*([1-9][spdfgh](?:[1-9]/2)?)$")
+
+# Top-level metadata rebuilt from the per-file blocks whenever they change.
+DERIVED_KEYS = ("source_file", "date_acquired", "total_spectra", "spectra_summary",
+                "spectra", "events", "depth_profile")
+# Written in place of a derived key the record holds and the rebuild no longer has.
+# The push merges metadata into the record key by key, so a key that is only left
+# out of the packet would stay on the record with its old value.
+CLEARED_VALUES: dict[str, Any] = {"events": [], "depth_profile": {}}
 
 
 class VgdFormatError(ValueError):
@@ -894,3 +922,359 @@ def load_vgd_file(path: str | os.PathLike, name: str | None = None) -> VgdRegion
     except OSError as err:
         raise VgdFormatError(f"{name or path}: cannot be read ({err})") from err
     return parse_vgd(data, name or Path(path).name)
+
+
+# ------------------------------------------------- metadata from the blocks
+def _levels(block: dict[str, Any]) -> int:
+    try:
+        return min(MAX_LEVELS, max(1, int(block.get("num_levels") or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def spectra_from_block(block: dict[str, Any]) -> list[dict[str, Any]]:
+    """One per-spectrum summary per etch level, in the shape the Kratos ingestor uses."""
+    etch_times = block.get("cumulative_etch_times_s")
+    shared_keys = ("region", "technique", "pass_energy_eV", "dwell_time_s", "sweeps_completed",
+                   "date_acquired", "abscissa_label", "abscissa_unit", "ordinate_label",
+                   "ordinate_unit", "start_energy", "step_size", "num_points",
+                   "binding_energy_range_eV", "chemical_symbol", "transition", "work_function",
+                   "lens_mode", "photon_energy_eV", "source_file")
+    spectra = []
+    for level in range(_levels(block)):
+        spectrum: dict[str, Any] = {"region": block.get("region"), "index": level + 1}
+        spectrum.update({k: block[k] for k in shared_keys if block.get(k) is not None})
+        if isinstance(etch_times, list) and level < len(etch_times):
+            # the time etched before this level was measured. It is not called
+            # etch_time_s, which on an event (here as in KratosXpsIngestor) is the
+            # length of one etch cycle
+            spectrum["etch_level"] = level
+            spectrum["cumulative_etch_time_s"] = etch_times[level]
+        spectra.append(spectrum)
+    return spectra
+
+
+def _spectra_summary(blocks: list[dict[str, Any]]) -> list[str]:
+    """One line per region, pass energy and sweeps with the number of spectra, as Kratos writes it."""
+    groups: dict[tuple[Any, Any, Any], int] = {}
+    for block in blocks:
+        pass_energy = block.get("pass_energy_eV")
+        key = (block.get("region"), pass_energy if isinstance(pass_energy, (int, float)) else None,
+               block.get("sweeps_completed"))
+        groups[key] = groups.get(key, 0) + _levels(block)
+    summary = []
+    for (region, pass_energy, sweeps), count in groups.items():
+        parts = [f"{count}x"]
+        if pass_energy is not None:
+            parts.append(f"pass energy {pass_energy:g} eV")
+        if sweeps is not None:
+            parts.append(f"sweeps {sweeps}")
+        summary.append(f"{region} ({', '.join(parts)})")
+    return summary
+
+
+def _etch_profile(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """'depth_profile' and 'events' for blocks that share their etch cycles, else nothing.
+
+    The region files of one depth profile share their etch cycles. Blocks whose etch
+    times differ belong to different profiles, which have no common list of cycles:
+    their times stay in the blocks and on each spectrum. A block with several levels
+    and no etch times (the file recorded none) is one such difference.
+    """
+    profiles: set[tuple[float, ...] | None] = set()
+    for block in blocks:
+        times = block.get("cumulative_etch_times_s")
+        if isinstance(times, list):
+            profiles.add(tuple(float(v) for v in times if isinstance(v, (int, float))))
+        elif _levels(block) > 1:
+            profiles.add(None)
+    common = profiles.pop() if len(profiles) == 1 else None
+    etch_times = list(common) if common else []
+    if len(etch_times) < 2:
+        return {}
+    ion_gun = next((b["ion_gun"] for b in blocks if isinstance(b.get("ion_gun"), dict)), {})
+    events = []
+    for cycle, (before, after) in enumerate(itertools.pairwise(etch_times), start=1):
+        event = {
+            "event_type": "Ion Gun Etch",
+            "cycle": cycle,
+            "etch_time_s": round(after - before, 3),
+            "cumulative_etch_time_s": after,
+            "beam_voltage_V": ion_gun.get("energy_eV"),
+            "ion_species": ion_gun.get("species"),
+            "ion_gun_mode": ion_gun.get("mode"),
+        }
+        events.append({k: v for k, v in event.items() if v is not None})
+    profile = {
+        "levels": len(etch_times),
+        "cumulative_etch_times_s": etch_times,
+        "total_etch_time_s": etch_times[-1],
+        **({"ion_gun": ion_gun} if ion_gun else {}),
+    }
+    return {"depth_profile": profile, "events": events}
+
+
+def derived_metadata(regions: dict[str, Any]) -> dict[str, Any]:
+    """The top-level keys that summarise every region file of the dataset.
+
+    `regions` is scientific_metadata['regions']: one block per region file, keyed by
+    file name. It may hold blocks written by earlier ingestions of sibling files.
+    """
+    blocks = [regions[k] for k in sorted(regions) if isinstance(regions[k], dict)]
+    spectra = [s for block in blocks for s in spectra_from_block(block)]
+    derived: dict[str, Any] = {
+        "total_spectra": len(spectra),
+        "spectra_summary": _spectra_summary(blocks),
+        "spectra": spectra,
+    }
+    # always written, so that a second region file replaces the name of the first on
+    # the record: the file name for one region file, the list of names for several
+    files = [b["source_file"] for b in blocks if b.get("source_file")]
+    if files:
+        derived["source_file"] = files[0] if len(files) == 1 else files
+    dates = sorted(b["date_acquired"] for b in blocks if isinstance(b.get("date_acquired"), str))
+    if dates:
+        derived["date_acquired"] = dates[0]
+    derived.update(_etch_profile(blocks))
+    return derived
+
+
+def header_metadata(region: VgdRegion) -> dict[str, Any]:
+    """Experiment-level fields, the same for every region file of one acquisition."""
+    header = {
+        "vendor": "Thermo Scientific",
+        "acquisition_software": "Avantage",
+        "software_version": region.software_version,
+        "instrument_model": region.instrument_model,
+        "experiment": region.experiment,
+        "sample_name": region.sample_name,
+        "technique": "XPS",
+        "anode_voltage_V": region.anode_voltage_V,
+        "emission_current_A": region.emission_current_A,
+        "xray_spot_size_um": region.xray_spot_size_um,
+        "flood_gun_mode": region.flood_gun_mode,
+        "photon_energy_eV": region.photon_energy_eV,
+        "photon_energy_assumed": True if region.photon_energy_assumed else None,
+    }
+    return {k: v for k, v in header.items() if v is not None}
+
+
+# ------------------------------------------------------------------- plots
+def _figure_image(fig) -> Image.Image:
+    buf = BytesIO()
+    # the renderer draws a line in pieces of this many points: a noisy line of
+    # MAX_PLOT_POINTS then takes about half the memory it takes in one piece
+    with plt.rc_context({"agg.path.chunksize": 1000}):
+        fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
+    buf.seek(0)
+    return Image.open(buf)
+
+
+def envelope_indices(counts: np.ndarray, max_points: int = MAX_PLOT_POINTS) -> np.ndarray:
+    """Indices of at most `max_points` points that keep the shape of a spectrum.
+
+    All points when there are no more than that; else the spectrum is cut into
+    stretches of equal length and the lowest and the highest point of each are kept,
+    in order, so every peak and every dip is still drawn at its full height.
+    """
+    n_points = len(counts)
+    if n_points <= max_points:
+        return np.arange(n_points)
+    width = -(-n_points // (max_points // 2))
+    stretches = -(-n_points // width)
+    padded = np.concatenate([counts, np.full(stretches * width - n_points, counts[-1])])
+    blocks = padded.reshape(stretches, width)
+    low, high = blocks.argmin(axis=1), blocks.argmax(axis=1)
+    starts = np.arange(stretches) * width
+    pairs = np.stack([starts + np.minimum(low, high), starts + np.maximum(low, high)], axis=1)
+    return np.minimum(pairs.ravel(), n_points - 1)
+
+
+def plot_region(region: VgdRegion, caption: str) -> Image.Image:
+    """Counts against binding energy; the levels of a multi-level file in one plot.
+
+    At most MAX_PLOT_LEVELS evenly spaced levels are drawn, the first and the last
+    among them, and each with at most MAX_PLOT_POINTS points (envelope_indices), so
+    the time and memory a plot takes do not grow with the size of the file.
+    """
+    fig, ax = plt.subplots()
+    try:
+        be = region.binding_energy()
+
+        def line(level: int, **style: Any) -> None:
+            counts = region.counts[level]
+            keep = envelope_indices(counts)
+            ax.plot(be[keep], counts[keep], **style)
+
+        if region.num_levels > 1:
+            # coloured by etch time where the file records it, else by level number
+            timed = region.etch_times_s is not None
+            scale = np.asarray(region.etch_times_s if timed else range(1, region.num_levels + 1),
+                               dtype=float)
+            norm = plt.Normalize(float(scale.min()), float(scale.max()))
+            cmap = plt.get_cmap("viridis")
+            drawn = np.unique(np.linspace(0, region.num_levels - 1,
+                                          min(region.num_levels, MAX_PLOT_LEVELS)).round().astype(int))
+            for level in drawn:
+                line(level, color=cmap(norm(scale[level])), linewidth=0.7)
+            mappable = plt.cm.ScalarMappable(norm=norm, cmap=cmap)
+            fig.colorbar(mappable, ax=ax, label="Etch time (s)" if timed else "Level")
+            if len(drawn) < region.num_levels:
+                ax.annotate(f"{len(drawn)} of {region.num_levels} levels drawn", (0.02, 0.97),
+                            xycoords="axes fraction", va="top", fontsize=8)
+        else:
+            line(0, color="tab:blue", linewidth=0.8)
+        ax.set_xlim(float(be.max()), float(be.min()))
+        ax.set_xlabel("Binding Energy (eV)")
+        ax.set_ylabel("Intensity (counts)")
+        ax.set_title(caption)
+        return _figure_image(fig)
+    finally:
+        plt.close(fig)
+
+
+def plot_depth_map(region: VgdRegion, caption: str) -> Image.Image:
+    """Counts as an image: binding energy across, level down."""
+    fig, ax = plt.subplots()
+    try:
+        be = region.binding_energy()
+        image = ax.imshow(region.counts, aspect="auto", cmap="viridis", interpolation="nearest",
+                          extent=(float(be[0]), float(be[-1]), region.num_levels - 0.5, -0.5))
+        ax.set_xlim(float(be.max()), float(be.min()))
+        ticks = np.unique(np.linspace(0, region.num_levels - 1, min(region.num_levels, 8)).astype(int))
+        ax.set_yticks(ticks)
+        if region.etch_times_s is not None:
+            ax.set_yticklabels([f"{region.etch_times_s[i]:.0f}" for i in ticks])
+            ax.set_ylabel("Etch time (s)")
+        else:
+            ax.set_yticklabels([str(i + 1) for i in ticks])
+            ax.set_ylabel("Level")
+        ax.set_xlabel("Binding Energy (eV)")
+        ax.set_title(caption)
+        fig.colorbar(image, ax=ax, label="Intensity (counts)")
+        return _figure_image(fig)
+    finally:
+        plt.close(fig)
+
+
+# ---------------------------------------------------------------- ingestor
+class ThermoXpsIngestor(CrucibleDatasetIngestor):
+    """Thermo Avantage .vgd region file: one energy region at every etch level.
+
+    The metadata of a file lives under scientific_metadata['regions'][<file name>],
+    which this ingestion owns, so the region files of one sample can share a dataset:
+    each adds its own block, and the top-level summary (spectra, events,
+    depth_profile, spectra_summary) is rebuilt from all the blocks. A dataset with a
+    single region file is the simple case of the same thing.
+    """
+    description: ClassVar[str | None] = (
+        "Thermo Scientific Avantage XPS region file (.vgd; K-Alpha, Nexsa, ESCALAB): "
+        "acquisition settings, a per-spectrum summary for every etch level of a depth "
+        "profile, and spectrum thumbnails. Camera snapshots saved as .vgd are not ingested."
+    )
+    file_extensions: ClassVar[tuple[str, ...]] = (".vgd",)
+
+    def _key(self) -> str:
+        """The name of the uploaded file, which is the key of its block under 'regions'."""
+        return Path(self.match_name).name
+
+    def _region(self) -> VgdRegion:
+        region = getattr(self, "_parsed", None)
+        if region is None:
+            region = load_vgd_file(self.file_to_upload, self._key())
+            self._parsed = region
+        return region
+
+    def is_file_supported(self) -> bool:
+        if not self.match_name.lower().endswith(".vgd"):
+            return False
+        try:
+            with open(self.file_to_upload, "rb") as fh:
+                if fh.read(8) != CFB_MAGIC:
+                    return False
+            self._region()
+        except VgdSnapshotError as err:
+            logger.info(f"{self.match_name} is an Avantage camera snapshot, not a spectrum: {err}")
+            return False
+        except (VgdFormatError, OSError) as err:
+            logger.info(f"{self.match_name} is not an Avantage region file: {err}")
+            return False
+        return True
+
+    def parse_instrument(self) -> None:
+        if THERMO_XPS_INSTRUMENT_MFID and not (
+                self.instrument_mfid or self.instrument_id or self.instrument_name):
+            self.instrument_name = THERMO_XPS_INSTRUMENT_NAME
+            self.instrument_id = THERMO_XPS_INSTRUMENT_ID
+            self.instrument_mfid = THERMO_XPS_INSTRUMENT_MFID
+        super().parse_instrument()
+
+    def parse_measurement(self) -> None:
+        self.measurement = "XPS"
+
+    def parse_data_type(self) -> None:
+        self.data_type = "XPS Spectrum"
+
+    def parse_file_timestamp(self) -> None:
+        started = self._region().date_acquired
+        if started is not None:
+            self.timestamp = started.isoformat()
+        else:
+            CrucibleDatasetIngestor.parse_file_timestamp(self)
+
+    def parse_keywords(self) -> None:
+        region = self._region()
+        self.keywords += ["Thermo Avantage"]
+        if region.instrument_model:
+            self.keywords += [region.instrument_model]
+        if region.is_depth_profile:
+            self.keywords += ["depth profile"]
+        super().parse_keywords()
+
+    def get_scientific_metadata(self) -> None:
+        CrucibleDatasetIngestor.get_scientific_metadata(self)
+        region = self._region()
+        regions = {self._key(): region.to_dict()}
+        self.scientific_metadata.update(header_metadata(region))
+        self.scientific_metadata.update(derived_metadata(regions))
+        self.scientific_metadata["regions"] = regions
+
+    def owned_metadata_paths(self):
+        # a re-ingested region file replaces its own block; the blocks of sibling
+        # region files that share the dataset are left alone
+        return [("regions", self._key())]
+
+    def to_ig_from_sql(self, dataset_obj, sql_import_attr):
+        super().to_ig_from_sql(dataset_obj, sql_import_attr)
+        # the record may hold blocks of sibling region files, and its own summary is
+        # from before this file changed: rebuild the summary from the merged blocks
+        regions = self.scientific_metadata.get("regions")
+        if isinstance(regions, dict):
+            held = [key for key in DERIVED_KEYS if key in self.scientific_metadata]
+            for key in held:
+                del self.scientific_metadata[key]
+            self.scientific_metadata.update(derived_metadata(regions))
+            # a derived key that no longer applies (the events of a profile whose region
+            # files now disagree, say) is written empty, not left out: see CLEARED_VALUES
+            for key in held:
+                self.scientific_metadata.setdefault(key, CLEARED_VALUES.get(key))
+            # the dataset starts when its first region file did, whichever of its
+            # files was ingested last
+            started = self.scientific_metadata.get("date_acquired")
+            if isinstance(started, str) and started:
+                self.timestamp = started
+
+    def get_thumbnails(self) -> None:
+        self.thumbnails = []
+        region = self._region()
+        # the caption is the file name without its extension: unique to the file, so
+        # a re-ingested file replaces its thumbnails
+        name = str(PurePosixPath(self._key()).with_suffix(""))
+        plots = [(plot_region, name)]
+        if region.num_levels >= 3:
+            plots.append((plot_depth_map, f"{name} depth map"))
+        for plot, caption in plots:
+            try:
+                self.add_thumbnail(plot(region, caption), caption, size=(500, 500), replace=True)
+            except Exception as err:
+                logger.error(f"Failed to generate XPS thumbnail for {caption!r}: {err}")

@@ -1,4 +1,4 @@
-"""Reader for Thermo Avantage .vgd XPS region files, fully offline.
+"""Thermo Avantage .vgd XPS region files and ThermoXpsIngestor, fully offline.
 
 No instrument data is needed: a small compound-file writer below lays out the streams
 Avantage writes (VGData, VGDataAxes, VGSpaceAxes, the summary and acquisition property
@@ -9,24 +9,32 @@ files have them. Sample names, folders and dates are made up.
 """
 from __future__ import annotations
 
+import json
 import struct
 import tracemalloc
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from PIL import Image
 
+from crucible_ingestion.client import set_client
+from crucible_ingestion.data_ingestion import parse
 from crucible_ingestion.ingestors import thermo_xps_ingestor
+from crucible_ingestion.ingestors.registry import capabilities, find_supported_ingestor
 from crucible_ingestion.ingestors.thermo_xps_ingestor import (
     ACQUISITION_STREAM,
     SUMMARY_STREAM,
     CompoundFile,
+    ThermoXpsIngestor,
     VgdFormatError,
     VgdSnapshotError,
     experiment_path,
     load_vgd_file,
     parse_vgd,
+    plot_region,
     region_name,
     sample_from_path,
     split_core_level,
@@ -781,3 +789,479 @@ def test_dates_outside_a_plausible_window_are_absent():
     # no date at all
     undated = region_bytes(acquisition={303: _ticks(1)}, summary={12: _ticks(YEAR_9999)})
     assert parse_vgd(undated, "C1s Scan.VGD").date_acquired is None
+
+
+# ---------------------------------------------------------------- ingestor
+TEST_DSID = "0tj5ftr59szcd0000g7f5yd9xr"
+
+
+class FakeDatasets:
+    def __init__(self, existing=None):
+        self.existing = existing
+
+    def get(self, dsid, include_metadata=True):
+        return self.existing
+
+    def list_files(self, dsid):
+        return []
+
+
+@pytest.fixture
+def offline_client():
+    set_client(SimpleNamespace(datasets=FakeDatasets()))
+    yield
+    set_client(None)
+
+
+def ingestor(path: str, file_name: str) -> ThermoXpsIngestor:
+    return ThermoXpsIngestor(file_to_upload=path, file_name=file_name, unique_id="x")
+
+
+def test_matches_by_name_and_content(tmp_path):
+    path = opaque(tmp_path, region_bytes())
+    assert ingestor(path, "C1s Scan.VGD").is_file_supported()
+    assert ingestor(path, "c1s scan.vgd").is_file_supported()
+    assert not ingestor(path, "C1s Scan.txt").is_file_supported()
+    # without a file name the opaque path is all there is to match on
+    assert not ThermoXpsIngestor(file_to_upload=path, unique_id="x").is_file_supported()
+
+    ig, name = find_supported_ingestor(path, "x", file_name="C1s Scan.VGD")
+    assert name == "ThermoXpsIngestor"
+    assert isinstance(ig, ThermoXpsIngestor)
+
+
+def test_camera_snapshot_is_not_ingested(tmp_path):
+    path = opaque(tmp_path, snapshot_bytes())
+    assert not ingestor(path, "film-7.vgd").is_file_supported()
+    assert find_supported_ingestor(path, "x", file_name="film-7.vgd") == (None, None)
+
+
+def test_files_the_reader_refuses_are_not_supported(tmp_path, monkeypatch):
+    unreadable = {
+        "text": NOT_COMPOUND,
+        "document": OTHER_COMPOUND,
+        "properties": crowded_properties(),
+        "table": inflated_table(),
+        "axes": padded_axes(),
+        "storages": nested_storages(),
+        "levels": many_levels(thermo_xps_ingestor.MAX_LEVELS + 1),
+    }
+    for name, data in unreadable.items():
+        assert not ingestor(opaque(tmp_path, data, name), f"{name}.vgd").is_file_supported(), name
+    assert not ingestor(str(tmp_path / "missing"), "gone.vgd").is_file_supported()
+
+    path = opaque(tmp_path, region_bytes(), "big")
+    assert ingestor(path, "big.vgd").is_file_supported()
+    monkeypatch.setattr(thermo_xps_ingestor, "MAX_FILE_BYTES", 1024)
+    assert not ingestor(path, "big.vgd").is_file_supported()
+
+
+@DAMAGED
+def test_damaged_files_are_not_supported(tmp_path, mutate):
+    assert not ingestor(opaque(tmp_path, mutate(region_bytes())), "bad.vgd").is_file_supported()
+
+
+@UNTIMED_LEVELS
+def test_levels_without_etch_times_get_no_etch_events(tmp_path, offline_client, axes):
+    data = restreamed(region_bytes(), VGSpaceAxes=axes)
+    packet = parse(opaque(tmp_path, data), "dsid_levels", file_name="C1s Scan.VGD")
+    md = packet.scientific_metadata
+    # the three spectra are there, numbered by index; no duration is stated anywhere
+    assert md["total_spectra"] == 3
+    assert [s["index"] for s in md["spectra"]] == [1, 2, 3]
+    assert "events" not in md and "depth_profile" not in md
+    block = md["regions"]["C1s Scan.VGD"]
+    assert block["num_levels"] == 3
+    assert "cumulative_etch_times_s" not in block
+    assert "etch_time" not in json.dumps(md)
+    assert "depth profile" not in packet.keywords
+    assert [t["caption"] for t in packet.thumbnails] == ["C1s Scan", "C1s Scan depth map"]
+
+
+def test_account_folder_of_the_recorded_path_never_reaches_the_packet(tmp_path, offline_client):
+    packet = parse(opaque(tmp_path, region_bytes()), "dsid_path", file_name="C1s Scan.VGD")
+    assert packet.scientific_metadata["regions"]["C1s Scan.VGD"]["dataset_filename"] == (
+        rf"run\Experiment\{SETTING}\film-7\Depth Profile\C1s Scan.VGD")
+    assert ACCOUNT not in json.dumps(packet.to_dict())
+    assert "UserData" not in json.dumps(packet.to_dict())
+
+
+def test_a_file_saved_outside_the_avantage_layout_names_no_sample(tmp_path, offline_client):
+    # no 'Experiment' folder: the folder that holds the file is an account folder here
+    loose = region_bytes(acquisition={16: _lpwstr(r"C:\Users\some.person\C1s Scan.VGD")})
+    packet = parse(opaque(tmp_path, loose), "dsid_loose", file_name="C1s Scan.VGD")
+    md = packet.scientific_metadata
+    assert "sample_name" not in md
+    assert md["regions"]["C1s Scan.VGD"]["dataset_filename"] == "C1s Scan.VGD"
+    assert "some.person" not in json.dumps(packet.to_dict())
+
+
+def test_endless_text_never_reaches_the_packet(tmp_path, offline_client):
+    packet = parse(opaque(tmp_path, endless_text()), "dsid_text", file_name="C1s Scan.VGD")
+    body = json.dumps(packet.to_dict()["scientific_metadata"])
+    assert "AAAA" not in body and "\\u0007" not in body and "\\r" not in body
+    assert len(body) < 4000
+    assert max(len(k) for k in packet.keywords) < 20
+
+
+def test_a_file_without_a_plausible_date_takes_the_time_of_the_upload(tmp_path, offline_client):
+    undated = region_bytes(acquisition={303: _ticks(1)}, summary={12: _ticks(YEAR_9999)})
+    packet = parse(opaque(tmp_path, undated), "dsid_dates", file_name="C1s Scan.VGD")
+    assert "date_acquired" not in packet.scientific_metadata
+    assert "date_acquired" not in packet.scientific_metadata["regions"]["C1s Scan.VGD"]
+    assert packet.dataset_fields["timestamp"][:2] == "20"
+
+
+def test_a_plot_draws_a_bounded_number_of_levels(monkeypatch):
+    drawn = []
+    monkeypatch.setattr(thermo_xps_ingestor, "_figure_image",
+                        lambda fig: drawn.append(len(fig.axes[0].lines)) or Image.new("RGB", (4, 4)))
+    plot_region(parse_vgd(many_levels(thermo_xps_ingestor.MAX_LEVELS), "levels.vgd"), "levels")
+    plot_region(parse_vgd(region_bytes(), "C1s Scan.VGD"), "C1s Scan")
+    # 40 of the 500 levels, and all three of a file that has three
+    assert drawn == [thermo_xps_ingestor.MAX_PLOT_LEVELS, 3]
+
+
+def test_a_long_noisy_spectrum_is_drawn_with_a_bounded_number_of_points(monkeypatch):
+    # a noisy line of 120,000 points costs the renderer hundreds of MB; the plot keeps
+    # the lowest and highest count of each stretch instead, so the spike stays drawn
+    n = 120_000
+    counts = 200.0 + 50.0 * np.random.default_rng(1).random(n)
+    counts[70_001] = 5_000.0
+    data = compound_bytes({
+        "VGData": counts.astype("<f8").tobytes(),
+        "VGDataAxes": data_axes(n - 1),
+        "VGSpaceAxes": struct.pack("<Ii", 0x20000, 1) + _axis(n, 100.0, 0.01, ENERGY),
+    })
+    lines = []
+    monkeypatch.setattr(thermo_xps_ingestor, "_figure_image",
+                        lambda fig: lines.extend(fig.axes[0].lines) or Image.new("RGB", (4, 4)))
+    plot_region(parse_vgd(data, "C1s Scan.VGD"), "C1s Scan")
+    (line,) = lines
+    x, y = np.asarray(line.get_xdata()), np.asarray(line.get_ydata())
+    assert len(y) <= thermo_xps_ingestor.MAX_PLOT_POINTS
+    assert y.max() == counts.max() and y.min() == counts.min()
+    assert np.all(np.diff(x) <= 0)  # still in order along the energy axis
+
+    # every point of a spectrum that fits, and at most the cap for any length
+    assert len(thermo_xps_ingestor.envelope_indices(counts[:2_000])) == 2_000
+    for size in (4_001, 9_999, 120_000, 2_000_000):
+        keep = thermo_xps_ingestor.envelope_indices(np.random.default_rng(size).random(size))
+        assert len(keep) <= thermo_xps_ingestor.MAX_PLOT_POINTS
+        assert keep[0] >= 0 and keep[-1] < size and np.all(np.diff(keep) >= 0)
+
+
+# ------------------------------------------------------------------ packet
+def test_depth_profile_packet(tmp_path, offline_client):
+    path = opaque(tmp_path, region_bytes())
+    packet = parse(path, "dsid_depth", file_name="C1s Scan.VGD")
+
+    assert packet.ingestion_class == "ThermoXpsIngestor"
+    df = packet.dataset_fields
+    assert df["measurement"] == "XPS"
+    assert df["data_type"] == "XPS Spectrum"
+    assert df["data_format"] == "VGD"
+    assert df["dataset_name"] == "C1s Scan.VGD"
+    assert df["timestamp"] == ACQUIRED.isoformat()
+    # no Crucible instrument record is known, so none is claimed
+    assert df["instrument_name"] is None
+    assert df["instrument_id"] is None
+    assert df["instrument_mfid"] is None
+    assert {"XPS", "XPS Spectrum", "Thermo Avantage", "K-Alpha+", "depth profile"} <= set(packet.keywords)
+
+    md = packet.scientific_metadata
+    json.dumps(md)
+    assert md["source_file"] == "C1s Scan.VGD"
+    assert md["vendor"] == "Thermo Scientific"
+    assert md["acquisition_software"] == "Avantage"
+    assert md["software_version"] == "v5.988 : Build 06539"
+    assert md["instrument_model"] == "K-Alpha+"
+    assert md["experiment"] == EXPERIMENT
+    assert md["sample_name"] == "film-7"
+    assert md["technique"] == "XPS"
+    assert md["date_acquired"] == ACQUIRED.isoformat()
+    assert md["photon_energy_eV"] == pytest.approx(HV, abs=1e-3)
+    assert "photon_energy_assumed" not in md
+    assert md["anode_voltage_V"] == 12000.0
+    assert md["emission_current_A"] == pytest.approx(0.006)
+    assert md["xray_spot_size_um"] == 400.0
+    assert md["flood_gun_mode"] == "Default FG03 mode"
+    assert md["total_spectra"] == 3
+    assert md["spectra_summary"] == ["C 1s (3x, pass energy 50 eV, sweeps 5)"]
+
+    # the same per-spectrum keys the Kratos ingestor writes, one entry per etch level
+    assert [s["index"] for s in md["spectra"]] == [1, 2, 3]
+    spec = md["spectra"][1]
+    assert spec["region"] == "C 1s"
+    assert spec["technique"] == "XPS"
+    assert spec["chemical_symbol"] == "C"
+    assert spec["transition"] == "1s"
+    assert spec["pass_energy_eV"] == 50.0
+    assert spec["dwell_time_s"] == 0.05
+    assert spec["sweeps_completed"] == 5
+    assert spec["date_acquired"] == ACQUIRED.isoformat()
+    assert spec["abscissa_label"] == "Kinetic Energy"
+    assert spec["abscissa_unit"] == "eV"
+    assert spec["ordinate_label"] == "Intensity"
+    assert spec["ordinate_unit"] == "counts"
+    assert spec["start_energy"] == pytest.approx(HV - 298.0)
+    assert spec["step_size"] == pytest.approx(0.1)
+    assert spec["num_points"] == 300
+    assert spec["binding_energy_range_eV"] == pytest.approx([298.0, 268.1])
+    assert spec["photon_energy_eV"] == pytest.approx(HV, abs=1e-3)
+    assert spec["work_function"] == 4.2
+    assert spec["source_file"] == "C1s Scan.VGD"
+    assert not any(isinstance(v, (list, dict)) and len(v) > 2 for v in spec.values())
+    # a spectrum carries the time etched before it under the name the events use for
+    # it; etch_time_s is the length of one cycle, as in the Kratos events
+    assert spec["etch_level"] == 1
+    assert spec["cumulative_etch_time_s"] == 30.3
+    assert "etch_time_s" not in spec
+
+    assert md["depth_profile"] == {
+        "levels": 3,
+        "cumulative_etch_times_s": [0.0, 30.3, 60.6],
+        "total_etch_time_s": 60.6,
+        "ion_gun": {"description": "Ar+ 2000, High (monatomic)", "species": "Ar+",
+                    "mode": "2000, High (monatomic)", "energy_eV": 2000.0},
+    }
+    assert md["events"] == [
+        {"event_type": "Ion Gun Etch", "cycle": 1, "etch_time_s": 30.3,
+         "cumulative_etch_time_s": 30.3, "beam_voltage_V": 2000.0, "ion_species": "Ar+",
+         "ion_gun_mode": "2000, High (monatomic)"},
+        {"event_type": "Ion Gun Etch", "cycle": 2, "etch_time_s": 30.3,
+         "cumulative_etch_time_s": 60.6, "beam_voltage_V": 2000.0, "ion_species": "Ar+",
+         "ion_gun_mode": "2000, High (monatomic)"},
+    ]
+    assert [s["cumulative_etch_time_s"] for s in md["spectra"][1:]] == [
+        e["cumulative_etch_time_s"] for e in md["events"]]
+
+    block = md["regions"]["C1s Scan.VGD"]
+    assert block["title"] == "C1s Scan"
+    assert block["num_levels"] == 3
+    assert block["cumulative_etch_times_s"] == [0.0, 30.3, 60.6]
+    assert block["dataset_filename"].endswith(r"film-7\Depth Profile\C1s Scan.VGD")
+    assert block["ion_gun"]["species"] == "Ar+"
+
+    # every level in one plot, then the depth map
+    assert [t["caption"] for t in packet.thumbnails] == ["C1s Scan", "C1s Scan depth map"]
+    assert all(t["replace"] for t in packet.thumbnails)
+    assert packet.samples == [] and packet.children == []
+
+
+def test_single_level_region_has_no_depth_profile(tmp_path, offline_client):
+    path = opaque(tmp_path, region_bytes(title="XPS Survey", be_hi=1350.0, n=1361, step=1.0,
+                                         levels=(0.0,), pass_energy=200.0, dwell=0.01,
+                                         sweeps=2, gun=False))
+    packet = parse(path, "dsid_single", file_name="XPS Survey.VGD")
+    md = packet.scientific_metadata
+    assert md["total_spectra"] == 1
+    assert md["spectra_summary"] == ["XPS Survey (1x, pass energy 200 eV, sweeps 2)"]
+    spec = md["spectra"][0]
+    assert spec["region"] == "XPS Survey"
+    assert spec["num_points"] == 1361
+    assert "chemical_symbol" not in spec and "cumulative_etch_time_s" not in spec
+    assert "events" not in md and "depth_profile" not in md
+    assert "cumulative_etch_times_s" not in md["regions"]["XPS Survey.VGD"]
+    assert "depth profile" not in packet.keywords
+    assert [t["caption"] for t in packet.thumbnails] == ["XPS Survey"]
+
+
+def test_missing_photon_energy_is_assumed_and_flagged(tmp_path, offline_client):
+    path = opaque(tmp_path, region_bytes(hv=None))
+    md = parse(path, "dsid_hv", file_name="C1s Scan.VGD").scientific_metadata
+    assert md["photon_energy_eV"] == 1486.6
+    assert md["photon_energy_assumed"] is True
+    assert md["regions"]["C1s Scan.VGD"]["photon_energy_assumed"] is True
+    assert md["spectra"][0]["binding_energy_range_eV"][0] == pytest.approx(298.0)
+
+
+def test_timestamp_falls_back_to_the_creation_time(tmp_path, offline_client):
+    bare = restreamed(region_bytes(), acquisition=property_set({1: struct.pack("<Ih", 2, 1200)}))
+    packet = parse(opaque(tmp_path, bare), "dsid_ts", file_name="C1s Scan.VGD")
+    assert packet.dataset_fields["timestamp"] == CREATED.isoformat()
+    md = packet.scientific_metadata
+    assert "pass_energy_eV" not in md["spectra"][0]
+    assert "instrument_model" not in md
+    assert md["spectra_summary"] == ["C 1s (3x)"]
+
+
+# ----------------------------------------------- several files, one dataset
+class Record:
+    """The scientific metadata and timestamp of a dataset record, updated the way the push does it.
+
+    push_packet() sends the packet's metadata with overwrite=False, a PATCH that merges
+    into what the record holds: a key of the packet replaces the record's, a key the
+    packet lacks stays as it was. The timestamp of the packet replaces the record's.
+    """
+
+    def __init__(self):
+        self.metadata: dict = {}
+        self.timestamp: str | None = None
+
+    def ingest(self, path: str, file_name: str, cls=None) -> dict:
+        existing = {"unique_id": TEST_DSID, "timestamp": self.timestamp,
+                    "scientific_metadata": json.loads(json.dumps(self.metadata))}
+        set_client(SimpleNamespace(datasets=FakeDatasets(existing if self.metadata else None)))
+        packet = parse(path, TEST_DSID, file_name=file_name)
+        if cls is not None:
+            assert packet.ingestion_class == cls.__name__
+        self.metadata.update(json.loads(json.dumps(packet.scientific_metadata)))
+        self.timestamp = packet.dataset_fields["timestamp"]
+        return packet.scientific_metadata
+
+
+def test_region_files_of_one_sample_can_share_a_dataset(tmp_path):
+    record = Record()
+    o1s = {"title": "O1s Scan", "be_hi": 540.0, "n": 200, "peak_be": 530.2, "sweeps": 10}
+    try:
+        first = record.ingest(opaque(tmp_path, region_bytes(), "a"), "C1s Scan.VGD")
+        assert first["source_file"] == "C1s Scan.VGD"
+        assert "events" in first and "depth_profile" in first
+
+        # the dataset record now holds the C 1s metadata; a sibling region file arrives
+        merged = record.ingest(opaque(tmp_path, region_bytes(**o1s), "b"), "O1s Scan.VGD")
+        assert sorted(merged["regions"]) == ["C1s Scan.VGD", "O1s Scan.VGD"]
+        assert merged["total_spectra"] == 6
+        assert merged["spectra_summary"] == ["C 1s (3x, pass energy 50 eV, sweeps 5)",
+                                             "O 1s (3x, pass energy 50 eV, sweeps 10)"]
+        assert [(s["region"], s["etch_level"]) for s in merged["spectra"]] == [
+            ("C 1s", 0), ("C 1s", 1), ("C 1s", 2), ("O 1s", 0), ("O 1s", 1), ("O 1s", 2)]
+        assert len(merged["events"]) == 2  # the etch cycles are shared, not repeated per region
+        assert merged["depth_profile"]["levels"] == 3
+        # the record no longer names the first file alone
+        assert merged["source_file"] == ["C1s Scan.VGD", "O1s Scan.VGD"]
+        assert record.metadata["source_file"] == ["C1s Scan.VGD", "O1s Scan.VGD"]
+
+        # re-ingesting a region file that changed replaces its own block and the summary
+        grown = opaque(tmp_path, region_bytes(levels=(0.0, 30.3, 60.6, 90.9)), "c")
+        again = record.ingest(grown, "C1s Scan.VGD")
+        assert sorted(again["regions"]) == ["C1s Scan.VGD", "O1s Scan.VGD"]
+        assert again["regions"]["C1s Scan.VGD"]["num_levels"] == 4
+        assert again["total_spectra"] == 7
+        # the sibling is still at three levels, so there is no common list of cycles yet.
+        # The keys are sent empty, because a key left out of the packet would keep the
+        # three-level profile and its two events on the record.
+        assert again["events"] == [] and again["depth_profile"] == {}
+        assert record.metadata["events"] == [] and record.metadata["depth_profile"] == {}
+        assert record.metadata["total_spectra"] == 7
+
+        grown = opaque(tmp_path, region_bytes(levels=(0.0, 30.3, 60.6, 90.9), **o1s), "d")
+        both = record.ingest(grown, "O1s Scan.VGD")
+        assert both["total_spectra"] == 8
+        assert both["depth_profile"]["cumulative_etch_times_s"] == [0.0, 30.3, 60.6, 90.9]
+        assert len(both["events"]) == 3
+        assert len(record.metadata["events"]) == 3
+        assert record.metadata["depth_profile"]["levels"] == 4
+
+        # a file re-ingested without its etch times takes the etch events off the record
+        untimed = restreamed(region_bytes(levels=(0.0, 30.3, 60.6, 90.9)), VGSpaceAxes=space_axes(
+            300, HV - 298.0, 0.1, [0.0, 30.3, 60.6, 90.9], level_kind=ANGLE))
+        record.ingest(opaque(tmp_path, untimed, "e"), "C1s Scan.VGD")
+        assert record.metadata["events"] == [] and record.metadata["depth_profile"] == {}
+        assert "cumulative_etch_times_s" not in record.metadata["regions"]["C1s Scan.VGD"]
+        assert "cumulative_etch_times_s" in record.metadata["regions"]["O1s Scan.VGD"]
+        spectra = record.metadata["spectra"]
+        assert [("cumulative_etch_time_s" in s) for s in spectra] == [False] * 4 + [True] * 4
+    finally:
+        set_client(None)
+
+
+def test_a_shared_dataset_starts_with_its_earliest_region_file(tmp_path):
+    # the survey is measured first and the regions after it; the files arrive in any order
+    def region_at(minutes: int, title: str) -> bytes:
+        return region_bytes(title=title, acquired=ACQUIRED + timedelta(minutes=minutes))
+
+    record = Record()
+    try:
+        record.ingest(opaque(tmp_path, region_at(7, "C1s Scan"), "a"), "C1s Scan.VGD")
+        assert record.timestamp == (ACQUIRED + timedelta(minutes=7)).isoformat()
+        record.ingest(opaque(tmp_path, region_at(0, "XPS Survey"), "b"), "XPS Survey.VGD")
+        assert record.timestamp == ACQUIRED.isoformat()
+        # a later file ingested last does not move the start of the dataset
+        md = record.ingest(opaque(tmp_path, region_at(3, "O1s Scan"), "c"), "O1s Scan.VGD")
+        assert md["date_acquired"] == ACQUIRED.isoformat()
+        assert record.timestamp == ACQUIRED.isoformat()
+    finally:
+        set_client(None)
+
+
+def test_spectra_summary_counts_by_region_and_settings(tmp_path):
+    # as KratosXpsIngestor writes it: one line for the same region measured with the
+    # same settings, however many files it came in, and a line of its own otherwise
+    record = Record()
+    try:
+        record.ingest(opaque(tmp_path, region_bytes(), "a"), "C1s Scan.VGD")
+        record.ingest(opaque(tmp_path, region_bytes(), "b"), "C1s Scan repeat.VGD")
+        md = record.ingest(opaque(tmp_path, region_bytes(sweeps=20), "c"), "C1s Scan long.VGD")
+        assert md["total_spectra"] == 9
+        assert md["spectra_summary"] == ["C 1s (3x, pass energy 50 eV, sweeps 20)",
+                                         "C 1s (6x, pass energy 50 eV, sweeps 5)"]
+    finally:
+        set_client(None)
+
+
+def test_a_single_region_file_writes_no_empty_summary_keys(tmp_path):
+    # empty events and depth_profile only ever replace values the record already holds
+    record = Record()
+    try:
+        survey = region_bytes(title="XPS Survey", be_hi=1350.0, n=1361, step=1.0, levels=(0.0,), gun=False)
+        for _ in range(2):  # the second time the record exists
+            md = record.ingest(opaque(tmp_path, survey), "XPS Survey.VGD")
+            assert "events" not in md and "depth_profile" not in md
+            assert md["source_file"] == "XPS Survey.VGD"
+        assert "events" not in record.metadata and "depth_profile" not in record.metadata
+    finally:
+        set_client(None)
+
+
+def test_values_entered_on_the_record_are_kept(tmp_path):
+    record = {
+        "unique_id": TEST_DSID,
+        "dataset_name": "Copper foil, C 1s",
+        "scientific_metadata": {"sample_name": "wafer 12", "operator_note": "after anneal"},
+    }
+    set_client(SimpleNamespace(datasets=FakeDatasets(record)))
+    try:
+        packet = parse(opaque(tmp_path, region_bytes()), TEST_DSID, file_name="C1s Scan.VGD")
+        assert packet.dataset_fields["dataset_name"] == "Copper foil, C 1s"
+        md = packet.scientific_metadata
+        assert md["sample_name"] == "wafer 12"
+        assert md["operator_note"] == "after anneal"
+        assert md["total_spectra"] == 3
+    finally:
+        set_client(None)
+
+
+# -------------------------------------------------------------- instrument
+def test_existing_instrument_is_kept(tmp_path):
+    record = {
+        "unique_id": TEST_DSID,
+        "instrument": {"unique_id": "0tqx9999999999999999999999",
+                       "instrument_name": "Some XPS", "instrument_id": None},
+    }
+    set_client(SimpleNamespace(datasets=FakeDatasets(record)))
+    try:
+        df = parse(opaque(tmp_path, region_bytes()), TEST_DSID, file_name="C1s Scan.VGD").dataset_fields
+        assert df["instrument_mfid"] == "0tqx9999999999999999999999"
+        assert df["instrument_name"] == "Some XPS"
+    finally:
+        set_client(None)
+
+
+def test_instrument_constants_apply_once_filled_in(tmp_path, offline_client, monkeypatch):
+    monkeypatch.setattr(thermo_xps_ingestor, "THERMO_XPS_INSTRUMENT_MFID", "0tqx8888888888888888888888")
+    monkeypatch.setattr(thermo_xps_ingestor, "THERMO_XPS_INSTRUMENT_ID", "thermo_xps")
+    monkeypatch.setattr(thermo_xps_ingestor, "THERMO_XPS_INSTRUMENT_NAME", "Thermo XPS")
+    packet = parse(opaque(tmp_path, region_bytes()), "dsid_inst", file_name="C1s Scan.VGD")
+    df = packet.dataset_fields
+    assert df["instrument_mfid"] == "0tqx8888888888888888888888"
+    assert df["instrument_id"] == "thermo_xps"
+    assert df["instrument_name"] == "Thermo XPS"
+    assert "Thermo XPS" in packet.keywords
+
+
+def test_listed_in_capabilities():
+    cap = next(c for c in capabilities() if c["name"] == "ThermoXpsIngestor")
+    assert cap["file_extensions"] == [".vgd"]
+    assert "Avantage" in cap["description"]
