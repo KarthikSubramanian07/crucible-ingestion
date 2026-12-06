@@ -1186,6 +1186,57 @@ def test_a_shared_dataset_starts_with_its_earliest_region_file(tmp_path):
         set_client(None)
 
 
+def test_samples_that_share_a_dataset_keep_their_own_depth_profiles(tmp_path):
+    # the same recipe on a second sample: its etch times differ by milliseconds, so
+    # the two samples used to have no profile and no events at all
+    other = {"sample": "film-8", "levels": (0.0, 30.301, 60.602)}
+    record = Record()
+    try:
+        md = record.ingest(opaque(tmp_path, region_bytes(), "a"), "film-7 C1s Scan.VGD")
+        assert md["depth_profile"]["levels"] == 3 and "depth_profiles" not in md
+
+        md = record.ingest(opaque(tmp_path, region_bytes(**other), "b"), "film-8 C1s Scan.VGD")
+        # the profile of the dataset is taken off the record and one per sample written
+        assert md["depth_profile"] == {} and record.metadata["depth_profile"] == {}
+        assert sorted(md["depth_profiles"]) == ["film-7", "film-8"]
+        assert md["depth_profiles"]["film-7"]["cumulative_etch_times_s"] == [0.0, 30.3, 60.6]
+        assert md["depth_profiles"]["film-8"]["cumulative_etch_times_s"] == [0.0, 30.301, 60.602]
+        assert md["depth_profiles"]["film-8"]["total_etch_time_s"] == 60.602
+        # the sample name the first file wrote gives way to the list of both
+        assert md["sample_names"] == ["film-7", "film-8"] and md["sample_name"] is None
+        assert [(e["sample_name"], e["cycle"], e["cumulative_etch_time_s"]) for e in md["events"]] == [
+            ("film-7", 1, 30.3), ("film-7", 2, 60.6), ("film-8", 1, 30.301), ("film-8", 2, 60.602)]
+        assert md["total_spectra"] == 6
+
+        # a second region of the second sample joins the profile of that sample
+        o1s = region_bytes(title="O1s Scan", be_hi=540.0, n=200, peak_be=530.2, **other)
+        md = record.ingest(opaque(tmp_path, o1s, "c"), "film-8 O1s Scan.VGD")
+        assert sorted(md["depth_profiles"]) == ["film-7", "film-8"]
+        assert len(md["events"]) == 4
+
+        # one sample whose region files disagree has no profile; the other keeps its own
+        grown = region_bytes(levels=(0.0, 30.301, 60.602, 90.903), sample="film-8")
+        md = record.ingest(opaque(tmp_path, grown, "d"), "film-8 C1s Scan.VGD")
+        assert sorted(md["depth_profiles"]) == ["film-7"]
+        assert [e["sample_name"] for e in md["events"]] == ["film-7", "film-7"]
+    finally:
+        set_client(None)
+
+
+def test_a_sample_name_entered_on_the_record_outlasts_the_files(tmp_path):
+    # a name no region file records was typed in by a person: neither one sample
+    # nor two replace it, while the list of the samples in the files is kept beside it
+    record = Record()
+    record.metadata["sample_name"] = "wafer 12"
+    try:
+        md = record.ingest(opaque(tmp_path, region_bytes(), "a"), "film-7 C1s Scan.VGD")
+        assert md["sample_name"] == "wafer 12" and "sample_names" not in md
+        md = record.ingest(opaque(tmp_path, region_bytes(sample="film-8"), "b"), "film-8 C1s Scan.VGD")
+        assert md["sample_name"] == "wafer 12" and md["sample_names"] == ["film-7", "film-8"]
+    finally:
+        set_client(None)
+
+
 def test_spectra_summary_counts_by_region_and_settings(tmp_path):
     # as KratosXpsIngestor writes it: one line for the same region measured with the
     # same settings, however many files it came in, and a line of its own otherwise

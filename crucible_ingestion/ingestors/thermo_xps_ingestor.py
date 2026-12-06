@@ -160,13 +160,18 @@ _PROFILE_FOLDERS = {"depth profile", "depthprofile", "profile", "snapshot", "sna
 _TITLE_SUFFIX_RE = re.compile(r"\s*\b(scan|region|spectrum|snapshot)\b\s*$", re.IGNORECASE)
 _CORE_LEVEL_RE = re.compile(r"^([A-Z][a-z]?)\s*([1-9][spdfgh](?:[1-9]/2)?)$")
 
+# The key under 'depth_profiles' for the blocks of a dataset that name no sample.
+UNNAMED_SAMPLE = "unnamed sample"
+
 # Top-level metadata rebuilt from the per-file blocks whenever they change.
 DERIVED_KEYS = ("source_file", "date_acquired", "total_spectra", "spectra_summary",
-                "spectra", "events", "depth_profile")
+                "spectra", "events", "depth_profile", "depth_profiles",
+                "sample_name", "sample_names")
 # Written in place of a derived key the record holds and the rebuild no longer has.
 # The push merges metadata into the record key by key, so a key that is only left
 # out of the packet would stay on the record with its old value.
-CLEARED_VALUES: dict[str, Any] = {"events": [], "depth_profile": {}}
+CLEARED_VALUES: dict[str, Any] = {"events": [], "depth_profile": {}, "depth_profiles": {},
+                                  "sample_name": None, "sample_names": []}
 
 
 class VgdFormatError(ValueError):
@@ -1014,6 +1019,32 @@ def _etch_profile(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     return {"depth_profile": profile, "events": events}
 
 
+def _etch_profiles(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """The etch profile of the dataset, or one per sample when it holds several samples.
+
+    The same etch recipe run on two samples leaves etch times that differ by
+    milliseconds, so the blocks of two samples never share one list of cycles. With
+    one sample the keys are 'depth_profile' and 'events'. With several they are
+    'depth_profiles', keyed by sample name, and 'events' with the sample name on every
+    event and the cycles counted per sample.
+    """
+    by_sample: dict[str, list[dict[str, Any]]] = {}
+    for block in blocks:
+        sample = block.get("sample_name")
+        by_sample.setdefault(sample if isinstance(sample, str) else "", []).append(block)
+    if len(by_sample) < 2:
+        return _etch_profile(blocks)
+    profiles: dict[str, Any] = {}
+    events: list[dict[str, Any]] = []
+    for sample in sorted(by_sample):
+        found = _etch_profile(by_sample[sample])
+        if found:
+            name = sample or UNNAMED_SAMPLE
+            profiles[name] = found["depth_profile"]
+            events += [{**event, "sample_name": name} for event in found["events"]]
+    return {"depth_profiles": profiles, "events": events} if profiles else {}
+
+
 def derived_metadata(regions: dict[str, Any]) -> dict[str, Any]:
     """The top-level keys that summarise every region file of the dataset.
 
@@ -1035,8 +1066,23 @@ def derived_metadata(regions: dict[str, Any]) -> dict[str, Any]:
     dates = sorted(b["date_acquired"] for b in blocks if isinstance(b.get("date_acquired"), str))
     if dates:
         derived["date_acquired"] = dates[0]
-    derived.update(_etch_profile(blocks))
+    # the sample of the dataset, or the list of them when it holds several
+    samples = _block_samples(regions)
+    if len(samples) == 1:
+        derived["sample_name"] = samples[0]
+    elif samples:
+        derived["sample_names"] = samples
+    derived.update(_etch_profiles(blocks))
     return derived
+
+
+def _block_samples(regions: Any) -> list[str]:
+    """The sample names the blocks of `regions` record, sorted, each once."""
+    if not isinstance(regions, dict):
+        return []
+    return sorted({block["sample_name"] for block in regions.values()
+                   if isinstance(block, dict) and isinstance(block.get("sample_name"), str)
+                   and block["sample_name"]})
 
 
 def header_metadata(region: VgdRegion) -> dict[str, Any]:
@@ -1047,7 +1093,6 @@ def header_metadata(region: VgdRegion) -> dict[str, Any]:
         "software_version": region.software_version,
         "instrument_model": region.instrument_model,
         "experiment": region.experiment,
-        "sample_name": region.sample_name,
         "technique": "XPS",
         "anode_voltage_V": region.anode_voltage_V,
         "emission_current_A": region.emission_current_A,
@@ -1158,6 +1203,14 @@ def plot_depth_map(region: VgdRegion, caption: str) -> Image.Image:
 
 
 # ---------------------------------------------------------------- ingestor
+def _record_metadata(dataset_obj: Any) -> dict[str, Any]:
+    """The scientific metadata a dataset record holds, as the base class finds it."""
+    held = dataset_obj.get("scientific_metadata") if isinstance(dataset_obj, dict) else None
+    if isinstance(held, dict) and isinstance(held.get("scientific_metadata"), dict):
+        held = held["scientific_metadata"]
+    return held if isinstance(held, dict) else {}
+
+
 class ThermoXpsIngestor(CrucibleDatasetIngestor):
     """Thermo Avantage .vgd region file: one energy region at every etch level.
 
@@ -1165,7 +1218,11 @@ class ThermoXpsIngestor(CrucibleDatasetIngestor):
     which this ingestion owns, so the region files of one sample can share a dataset:
     each adds its own block, and the top-level summary (spectra, events,
     depth_profile, spectra_summary) is rebuilt from all the blocks. A dataset with a
-    single region file is the simple case of the same thing.
+    single region file is the simple case of the same thing. When the files of
+    several samples share a dataset, each sample has its own entry under
+    depth_profiles and its own etch events, and sample_names lists them in place of
+    sample_name. A sample name that no region file records was entered on the
+    record by a person and is kept.
     """
     description: ClassVar[str | None] = (
         "Thermo Scientific Avantage XPS region file (.vgd; K-Alpha, Nexsa, ESCALAB): "
@@ -1245,15 +1302,24 @@ class ThermoXpsIngestor(CrucibleDatasetIngestor):
         return [("regions", self._key())]
 
     def to_ig_from_sql(self, dataset_obj, sql_import_attr):
+        recorded = _record_metadata(dataset_obj)
         super().to_ig_from_sql(dataset_obj, sql_import_attr)
         # the record may hold blocks of sibling region files, and its own summary is
         # from before this file changed: rebuild the summary from the merged blocks
         regions = self.scientific_metadata.get("regions")
         if isinstance(regions, dict):
             held = [key for key in DERIVED_KEYS if key in self.scientific_metadata]
+            derived = derived_metadata(regions)
+            # a sample name that no region file, earlier or now, records was entered
+            # by a person and stays; one the files wrote is rebuilt with the rest
+            entered = recorded.get("sample_name")
+            if isinstance(entered, str) and entered and entered not in (
+                    set(_block_samples(recorded.get("regions"))) | set(_block_samples(regions))):
+                held = [key for key in held if key != "sample_name"]
+                derived.pop("sample_name", None)
             for key in held:
                 del self.scientific_metadata[key]
-            self.scientific_metadata.update(derived_metadata(regions))
+            self.scientific_metadata.update(derived)
             # a derived key that no longer applies (the events of a profile whose region
             # files now disagree, say) is written empty, not left out: see CLEARED_VALUES
             for key in held:
