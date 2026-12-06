@@ -43,6 +43,7 @@ from .gds_chipmap_ingestor import GdsChipMapIngestor
 from .horiba_ngs_ingestor import HoribaNgsIngestor
 from .kratos_xps_ingestor import KratosXpsIngestor
 from .thermo_xps_ingestor import ThermoXpsIngestor
+from .thermo_xps_archive_ingestor import ThermoXpsArchiveIngestor
 from .rigaku_smartlab120_ingestor import RigakuSmartLab120Ingestor
 from .emd_ingestor import BerkeleyEmdIngestor
 from .emd_velox_ingestor import VeloxEmdIngestor
@@ -86,6 +87,8 @@ ingestor_list = [AFMIngestor,
                 SpinbotSpinRunIngestor,
                 SpinRunIngestor_10kLegacy,
                 InorganicXRDIngestor,
+                # before InSituPlIngestor, which takes any zip with a .txt in a folder
+                ThermoXpsArchiveIngestor,
                 InSituPlIngestor,
                 CziIngestor,
                 DigitalMicrographIngestor,

@@ -38,6 +38,9 @@ A sample-level .vgd can instead be a camera snapshot (a 1280 x 960 image stored 
 the same streams). Its axes are X and Y (kinds 3 and 4, in micrometres); a file whose
 first axis is spatial is refused as an image, never read as a spectrum.
 
+ThermoXpsIngestor takes one region file. ThermoXpsArchiveIngestor, in
+thermo_xps_archive_ingestor, takes a .zip of a sample or experiment folder.
+
 The layout was read off the files of one K-Alpha+ (Avantage v5.988): region files
 of depth profiles and one snapshot. A file with a single data axis is read as one
 spectrum by extending that layout; no such file was at hand to check it against.
@@ -156,7 +159,7 @@ _LENGTH_UNITS = {"µm", "μm", "um", "nm", "mm"}
 _FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=UTC)
 # A date before this, or more than a day ahead of the clock, is damage and not a date.
 _EARLIEST_DATE = datetime(1990, 1, 1, tzinfo=UTC)
-_PROFILE_FOLDERS = {"depth profile", "depthprofile", "profile", "snapshot", "snapshots"}
+PROFILE_FOLDERS = {"depth profile", "depthprofile", "profile", "snapshot", "snapshots"}
 _TITLE_SUFFIX_RE = re.compile(r"\s*\b(scan|region|spectrum|snapshot)\b\s*$", re.IGNORECASE)
 _CORE_LEVEL_RE = re.compile(r"^([A-Z][a-z]?)\s*([1-9][spdfgh](?:[1-9]/2)?)$")
 
@@ -641,7 +644,7 @@ def _avantage_layout(parts: list[str]) -> tuple[int, int | None]:
     """
     last = len(parts) - 1
     sample = last - 1
-    while sample >= 0 and parts[sample].strip().lower() in _PROFILE_FOLDERS:
+    while sample >= 0 and parts[sample].strip().lower() in PROFILE_FOLDERS:
         sample -= 1
     anchors = [i for i, p in enumerate(parts[:-1]) if p.strip().lower() == "experiment"]
     if anchors:
